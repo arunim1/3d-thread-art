@@ -3,3 +3,5 @@ Pillow
 matplotlib
 tqdm
 IPython
+scipy
+pytest

@@ -163,7 +163,7 @@ def hooks_to_2d_image(hooks, camera_position, points_3d=None):
     assert len(hooks) >= 3
     assert hooks.shape[1] == 3
     assert any(camera_position[i] < np.min(hooks[:, i]) or camera_position[i] > np.max(hooks[:, i]) for i in range(3))
-    if points_3d is not None:
+    if points_3d is not None and len(points_3d) > 0:
         assert points_3d.shape[1] == 3
     
     camera_target = np.mean(hooks, axis=0) # center of the hooks
@@ -173,7 +173,7 @@ def hooks_to_2d_image(hooks, camera_position, points_3d=None):
     near = 0.1
     far = 1000
 
-    if points_3d is not None:
+    if points_3d is not None and len(points_3d) > 0:
         all_points = np.vstack((hooks, points_3d))
     else:
         all_points = hooks
@@ -320,7 +320,8 @@ def place_image(hooks, position, image):
     scale = min(x_ratio, y_ratio)
     new_size = int(tmp_arr.shape[0] * scale), int(tmp_arr.shape[1] * scale)
 
-    image.resize(new_size[::-1], Image.Resampling.LANCZOS)
+    # FIX: Actually assign the resized image back!
+    image = image.resize(new_size[::-1], Image.Resampling.LANCZOS)
     image = np.array(image.convert("L"))
     image = image[::-1]
 
@@ -328,7 +329,7 @@ def place_image(hooks, position, image):
 
     # Calculate translation
     translation = points_center - image_center
-    
+
     # Apply translation to image
     translated_image = np.zeros_like(hook_pixels_2d)
     y_start = max(0, int(translation[0]))
@@ -337,7 +338,7 @@ def place_image(hooks, position, image):
     x_end = min(hook_pixels_2d.shape[1], int(translation[1]) + image.shape[1])
 
     bounds = (y_start, y_end, x_start, x_end)
-    
+
     if image.ndim == 3:
         translated_image = np.zeros((*hook_pixels_2d.shape, 3))
         translated_image[y_start:y_end, x_start:x_end, :] = image[:y_end-y_start, :x_end-x_start, :]
@@ -345,6 +346,13 @@ def place_image(hooks, position, image):
     else:
         translated_image[y_start:y_end, x_start:x_end] = image[:y_end-y_start, :x_end-x_start]
         image = translated_image
+
+    # CRITICAL FIX: Normalize to [0, 1] to match pixelate output scale!
+    # Target: 0 = black (want threads), 1 = white (no threads)
+    # Pixelate: lower values = more threads (darker)
+    # After inversion in pixelate: higher values = fewer threads (lighter)
+    # So we need to normalize and invert: black (0) -> 0, white (255) -> 1
+    image = image / 255.0
 
     assert image.shape == hook_pixels_2d.shape
 
@@ -371,7 +379,19 @@ def get_fitness_function(hooks, positions, images):
             assert current_image.shape == pixels_2d.shape
             temp_image = np.minimum(current_image, pixels_2d)
 
-            loss += np.abs(temp_image[bounds[0]:bounds[1], bounds[2]:bounds[3]] - image[bounds[0]:bounds[1], bounds[2]:bounds[3]]).mean()
+            # Extract bounded regions
+            temp_bounded = temp_image[bounds[0]:bounds[1], bounds[2]:bounds[3]]
+            target_bounded = image[bounds[0]:bounds[1], bounds[2]:bounds[3]]
+
+            # Compute weighted loss - weight dark areas of target more heavily
+            # Dark areas (low values) in target are where we want threads
+            # Invert target to get weights: dark areas (0) → weight 1, light areas (1) → weight 0
+            weights = 1.0 - target_bounded + 0.1  # +0.1 so light areas still have some weight
+            weights = weights / weights.mean()  # Normalize
+
+            # Weighted mean absolute error
+            diff = np.abs(temp_bounded - target_bounded)
+            loss += (diff * weights).mean()
             temp_images.append(temp_image)
 
         return loss, temp_images
@@ -417,8 +437,11 @@ def optimize(hooks, color, positions, images, through_voxels_dict, n_lines=10):
         current_images = [pixelate(hooks, position, points_3d=all_through_voxels) for position in positions]
         # print([image.shape for image in current_images])
 
-        # randomly select 1/4 of the possible hooks
-        possible_hooks = np.random.choice(possible_hooks, len(possible_hooks)//8, replace=False)
+        # Randomly select a fraction of possible hooks for efficiency
+        # Increased from 1/8 to 1/3 for better results
+        sampling_fraction = 1/3
+        n_samples = max(1, int(len(possible_hooks) * sampling_fraction))
+        possible_hooks = np.random.choice(possible_hooks, n_samples, replace=False)
 
         # calculate the loss for each possible hook
         for possible_hook in possible_hooks:
